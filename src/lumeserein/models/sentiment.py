@@ -1,0 +1,131 @@
+"""Fit the unimodal classifiers and combine their class probabilities."""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import joblib
+import numpy as np
+import sklearn
+import torch
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline, make_pipeline
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+
+from ..constants import LABELS, RUN_VERSION
+from ..io import read_json
+from ..metrics import CLASS_IDS, macro_f1
+from .vision import ENCODER_ID, FEATURE_SIZE
+
+
+def make_text_model(max_features: int) -> Pipeline:
+    return make_pipeline(
+        TfidfVectorizer(analyzer="char", ngram_range=(1, 5), max_features=max_features, sublinear_tf=True),
+        LogisticRegression(class_weight="balanced", max_iter=1000),
+    )
+
+
+def fit_image_head(
+    train_features: np.ndarray, train_targets: np.ndarray,
+    val_features: np.ndarray, val_targets: np.ndarray,
+    *, seed: int, epochs: int, learning_rate: float, batch_size: int,
+) -> tuple[nn.Linear, list[dict]]:
+    # Only the small classification head is fitted. The cached vectors are fixed.
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(seed)
+        model = nn.Linear(FEATURE_SIZE, len(LABELS))
+    batches = DataLoader(
+        TensorDataset(torch.from_numpy(train_features), torch.from_numpy(train_targets)),
+        batch_size=batch_size, shuffle=True, generator=torch.Generator().manual_seed(seed),
+    )
+    sample_counts = np.bincount(train_targets, minlength=len(LABELS))
+    class_weights = torch.as_tensor(len(train_targets) / (len(LABELS) * sample_counts), dtype=torch.float32)
+    loss_fn = nn.CrossEntropyLoss(weight=class_weights)
+    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+    history = []
+    best_score, best_state = -1.0, None
+    for epoch in range(1, epochs + 1):
+        model.train()
+        loss_sum, weight_sum = 0.0, 0.0
+        for features, targets in batches:
+            optimizer.zero_grad(set_to_none=True)
+            loss = loss_fn(model(features), targets)
+            loss.backward()
+            optimizer.step()
+            batch_weight = class_weights[targets].sum().item()
+            loss_sum += loss.item() * batch_weight
+            weight_sum += batch_weight
+        model.eval()
+        score = macro_f1(val_targets, image_probabilities(model, val_features))
+        history.append({"epoch": epoch, "train_loss": loss_sum / weight_sum, "val_macro_f1": score})
+        if score > best_score:
+            best_score = score
+            best_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
+    model.load_state_dict(best_state)
+    return model.eval(), history
+
+
+@torch.inference_mode()
+def image_probabilities(head: nn.Linear, features: np.ndarray) -> np.ndarray:
+    return head(torch.from_numpy(features)).softmax(dim=1).numpy()
+
+
+def fuse(text: np.ndarray, image: np.ndarray, image_weight: float) -> np.ndarray:
+    return (1 - image_weight) * text + image_weight * image
+
+
+def select_weight(
+    targets: np.ndarray, text: np.ndarray, image: np.ndarray, candidates: tuple[float, ...]
+) -> tuple[float, list[dict]]:
+    scores = [
+        {"image_weight": weight, "val_macro_f1": macro_f1(targets, fuse(text, image, weight))}
+        for weight in candidates
+    ]
+    selected = max(scores, key=lambda row: (
+        row["val_macro_f1"], round(-abs(row["image_weight"] - 0.5), 12), -row["image_weight"],
+    ))
+    return selected["image_weight"], scores
+
+
+@dataclass(frozen=True)
+class SentimentModel:
+    text: Pipeline
+    image: nn.Linear
+    image_weight: float
+
+    def probabilities(self, captions: list[str], features: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if len(captions) != len(features):
+            raise ValueError("图像与配文数量不一致")
+        text = self.text.predict_proba(captions)
+        image = image_probabilities(self.image, features)
+        return text, image, fuse(text, image, self.image_weight)
+
+
+def load_run(directory: Path) -> dict:
+    run = read_json(directory / "run.json")
+    if (
+        run.get("run_version") != RUN_VERSION
+        or run.get("label_order") != list(LABELS)
+        or run.get("image_encoder") != ENCODER_ID
+    ):
+        raise ValueError(f"模型目录版本、类别或图像编码器不兼容：{directory}")
+    if run.get("versions", {}).get("scikit-learn") != sklearn.__version__:
+        raise ValueError("加载文本模型需要与训练时相同的 scikit-learn 版本")
+    return run
+
+
+def load_model(directory: Path, run: dict, seed: int) -> SentimentModel:
+    if str(seed) not in run["models"]:
+        raise ValueError(f"模型目录没有种子 {seed} 的训练结果")
+    image_weight = float(run["models"][str(seed)]["image_weight"])
+    if not 0 < image_weight < 1:
+        raise ValueError("模型文件的融合系数无效")
+    # Joblib uses pickle. Only load text models generated by a trusted run.
+    text = joblib.load(directory / "text.joblib")
+    if not np.array_equal(text.classes_, CLASS_IDS):
+        raise ValueError("文本模型的类别顺序与当前项目不一致")
+    head = nn.Linear(FEATURE_SIZE, len(LABELS))
+    state = torch.load(directory / f"seed-{seed}" / "image_head.pt", map_location="cpu", weights_only=True)
+    head.load_state_dict(state)
+    return SentimentModel(text, head.eval(), image_weight)

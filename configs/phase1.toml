@@ -1,0 +1,16 @@
+[data]
+dataset_dir = "data/raw/MVSA_Single"
+split_seed = 42
+rights_id = "mvsa-single-local"
+
+[vision]
+cache_dir = "data/processed/resnet18"
+device = "auto"
+batch_size = 16
+
+[training]
+seeds = [42, 43, 44]
+image_epochs = 20
+image_learning_rate = 0.001
+text_max_features = 30000
+image_weights = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
